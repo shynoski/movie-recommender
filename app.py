@@ -2,6 +2,7 @@ import streamlit as st
 
 import bisect
 import functools
+import html
 import re
 import sys
 import threading
@@ -9,6 +10,7 @@ import unicodedata
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent / "src"))
 from data import load_data, split_users, popular_enough, DATA_DIR, _read_dat
+import knn
 from knn import ItemKNNRecommender
 import pandas as pd
 import requests
@@ -503,6 +505,111 @@ def can_recommend(marks):
     return len(marks) >= MIN_PICKS and any(t in ("love", "like") for t in marks.values())
 
 
+# Why each movie was recommended:
+# A recommendation's score is the sum of what each loved/liked movie gave it:
+# similarity ** sim_power * tier weight, for every pick that has it among its
+# nearest neighbors (see knn.py). The reason line names the picks that gave
+# the most. The badge compares each score with the best one, because raw scores
+# can't be compared between users (more picks means bigger sums), so no numbers
+# are shown.
+REASON_MAX_PICKS = 2       # picks named in a reason line
+REASON_MIN_SHARE = 0.3     # a second pick is named only if it gave >= 30% of what the first did
+
+# (lowest score relative to the best, badge, color); checked top to bottom
+SCORE_BADGES = [
+    (0.9, "Top pick", "#1b7f3b"),
+    (0.7, "Strong match", "#2a62c9"),
+    (0.0, "Worth a try", "#7a5af8"),
+]
+POPULAR_BADGE = ("Popular pick", "#8a6100")
+TIER_VERBS = {"love": "loved", "like": "liked"}
+
+st.markdown(
+    """
+    <style>
+    .rec-badge {
+        display: inline-block;
+        padding: 0.1em 0.6em;
+        border-radius: 999px;
+        color: white;
+        font-size: 0.8em;
+        font-weight: 600;
+        margin-bottom: 0.3em;
+    }
+    .rec-reason {
+        font-size: 0.85em;
+        font-style: italic;
+        opacity: 0.85;
+        margin: 0.2em 0 0.5em 0;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+def pick_contributions(model, marks, movie_id):
+    """[(pick movieId, tier, points), ...] for the loved/liked picks that gave
+    `movie_id` points, most points first. Mirrors ItemKNNRecommender._knn_scores."""
+    row = model.movie_index.get(movie_id)
+    if row is None:
+        return []
+    k_nb = min(model.n_neighbors, model.nbr_idx.shape[1])
+    found = []
+    for pick, tier in marks.items():
+        weight = knn.TIER_WEIGHTS.get(tier)
+        pick_row = model.movie_index.get(pick)
+        if weight is None or pick_row is None:
+            continue
+        hits = (model.nbr_idx[pick_row, :k_nb] == row).nonzero()[0]
+        if hits.size:
+            sim = float(model.nbr_sim[pick_row, hits[0]])
+            if sim > 0:
+                found.append((pick, tier, sim ** model.sim_power * weight))
+    return sorted(found, key=lambda x: -x[2])
+
+
+def short_title(movie_id):
+    """'The Matrix' for 'Matrix, The (1999)'."""
+    raw = all_movies.title.get(movie_id)
+    return parse_title(raw)[0] if raw is not None else movie_title(movie_id)
+
+
+def _join(items):
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def reason_line(contributions):
+    """'Because you loved Coraline and liked Dr. Horrible.' from the top picks."""
+    if not contributions:
+        return "Similar to movies you loved and liked."
+    best = contributions[0][2]
+    named = [c for c in contributions[:REASON_MAX_PICKS] if c[2] >= REASON_MIN_SHARE * best]
+    # group by tier, loved first: "you loved A and B and liked C"
+    parts = []
+    for tier in ("love", "like"):
+        # titles without the year read better in a sentence: "loved Coraline"
+        titles = [short_title(m) for m, t, _ in named if t == tier]
+        if titles:
+            parts.append(f"{TIER_VERBS[tier]} {_join(titles)}")
+    return "Because you " + " and ".join(parts) + "."
+
+
+def score_badge(score, best):
+    """Badge for a score relative to the best recommendation's score."""
+    if score <= 0 or best <= 0:
+        return POPULAR_BADGE
+    ratio = score / best
+    for lowest, label, color in SCORE_BADGES:
+        if ratio >= lowest:
+            return label, color
+    return SCORE_BADGES[-1][1:]
+
+
+def badge_html(label, color):
+    return f'<span class="rec-badge" style="background:{color}">{label}</span>'
+
+
 # Page
 # ---------------------------------------------------------------------------
 # A mark changed and this is a full-page run, so the search fragment doesn't
@@ -617,7 +724,6 @@ for start in range(0, len(popular), per_row):
                 mark_buttons(movie_id, "popular")
 
 # Every marked movie, grouped by tier, where each mark can be changed or removed
-# ---------------------------------------------------------------------------
 all_marks = st.session_state.marks
 
 # Search hides movies the recommender doesn't know, but until the ratings have
@@ -643,7 +749,7 @@ if unknown_marks:
         f"{n} of your movies {'has' if n == 1 else 'have'} too few ratings for the "
         "recommender to use, so " + ("it doesn't" if n == 1 else "they don't")
         + f" count toward the {MIN_PICKS} or shape your picks. "
-        + ("It's marked ⚠️ below. You can keep it or remove it." if n == 1 else
+        + ("It's marked below. You can keep it or remove it." if n == 1 else
            "They're marked below. You can keep them or remove them.")
     )
 
@@ -663,7 +769,7 @@ else:
             for movie_id in shown:
                 title_col, buttons_col = st.columns([3, 2], vertical_alignment="center")
                 with title_col:
-                    flag = "⚠️ " if movie_id in unknown_marks else ""
+                    flag = "Not usable: " if movie_id in unknown_marks else ""
                     st.markdown(f"{flag}**{movie_title(movie_id)}**")
                     if flag:
                         st.caption("Too few ratings for the recommender to use.")
@@ -727,14 +833,23 @@ if st.session_state.show_recs and model_ready:
         n_seen = sum(1 for t in marks.values() if t == "seen")
         st.caption(f"Seen one of these? Mark it and you'll get a new pick in its place.")
 
-        recs = model.recommend(dict(marks), k=N_RECS)
+        recs = model.recommend_with_scores(dict(marks), k=N_RECS)
+        best_score = max((s for _, s in recs), default=0.0)
 
         cols = st.columns(N_RECS)
-        for col, movie_id in zip(cols, recs):
+        for col, (movie_id, score) in zip(cols, recs):
+            badge = score_badge(score, best_score)
+            if badge == POPULAR_BADGE:
+                reason = "Popular with lots of viewers. Mark more movies for more personal picks."
+            else:
+                reason = reason_line(pick_contributions(model, marks, movie_id))
             with col:
                 with st.container(border=True):
                     display_poster(movie_id)
+                    st.markdown(badge_html(*badge), unsafe_allow_html=True)
                     st.markdown(f"**{movie_title(movie_id)}**")
+                    st.markdown(f'<div class="rec-reason">{html.escape(reason)}</div>',
+                                unsafe_allow_html=True)
                     st.caption(movie_genres(movie_id))
                     for tier, label in TIER_LABELS.items():
                         st.button(
