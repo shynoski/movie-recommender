@@ -1,9 +1,10 @@
 import streamlit as st
 
 import sys
+import threading
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent / "src"))
-from data import load_data, split_users, popular_enough, DATA_DIR
+from data import load_data, split_users, popular_enough, DATA_DIR, _read_dat
 from knn import ItemKNNRecommender
 import pandas as pd
 import requests
@@ -81,9 +82,11 @@ def display_poster(movie_id):
     else:
         st.caption("Poster unavailable")
 
-# Connect backend recommendation model
-@st.cache_resource(show_spinner="Loading the recommender...")
-def load_model():
+# Recommender loading
+# The model takes a while to build, so it loads in a background thread while
+# the UI renders right away. The loader is a cache_resource, so it is started
+# once per server process and shared by every visitor.
+def build_model():
     ratings, movies = load_data()
     train, _, _ = split_users(ratings)
     allowed = popular_enough(train)
@@ -99,7 +102,72 @@ def load_model():
     return model, catalog, title_to_id
 
 
-model, catalog, title_to_id = load_model()
+class ModelLoader:
+    """Builds the recommender in a background thread.
+    Check .ready / .error; .result is (model, catalog, title_to_id) once ready."""
+
+    def __init__(self):
+        self.result = None
+        self.error = None
+        self._done = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        try:
+            self.result = build_model()
+        except Exception as exc:  # shown in the UI instead of crashing the page
+            self.error = exc
+        finally:
+            self._done.set()
+
+    @property
+    def ready(self):
+        return self._done.is_set() and self.error is None
+
+
+@st.cache_resource(show_spinner=False)
+def get_model_loader():
+    return ModelLoader()
+
+
+# Movie titles load in well under a second, so search and the popular picks
+# work before the model is ready.
+@st.cache_data(show_spinner=False)
+def load_movies():
+    if (DATA_DIR / "movies.dat").exists():  # ml-1m format
+        movies = _read_dat(DATA_DIR / "movies.dat", ["movieId", "title", "genres"])
+    else:
+        movies = pd.read_csv(DATA_DIR / "movies.csv")
+    return movies.set_index("movieId")
+
+
+loader = get_model_loader()
+model_ready = loader.ready
+
+if model_ready:
+    # Only movies the model knows about
+    model, catalog, title_to_id = loader.result
+else:
+    model = None
+    catalog = load_movies()
+    title_to_id = {t: int(m) for m, t in catalog.title.items()}
+
+
+# Shows loading progress and reruns the page once the model is ready, so the
+# recommendations button unlocks without the user doing anything.
+@st.fragment(run_every=1.0)
+def model_status():
+    if loader.error is not None:
+        st.error(f"The recommender failed to load: {loader.error}")
+        if st.button("Try again", key="retry_model"):
+            get_model_loader.clear()
+            st.rerun()
+    elif loader.ready:
+        if not model_ready:
+            st.rerun(scope="app")
+    else:
+        st.info("Loading the recommender...")
+
 
 def add_movie(title):
     if "picks" not in st.session_state:
@@ -145,6 +213,7 @@ if st.session_state.page == "results":
     st.stop()
 
 st.title("🎬 FLICK FINDER")
+model_status()
 
 st.header("Find your next favorite movie!")
 st.write("Choose five movies you love to discover what to watch next.")
@@ -276,6 +345,9 @@ if "recs" not in st.session_state:
     st.session_state.recs = []
 
 def generate_recs():
+    if not loader.ready:  # guard in case the button was clicked mid-load
+        return
+    model, catalog, title_to_id = loader.result
     ids = [title_to_id[t] for t in st.session_state.picks if t in title_to_id]
     recs = model.recommend(ids, k=5)
     st.session_state.recs = [
@@ -306,6 +378,8 @@ with mid:
         key="recs_btn",
         type="primary",
         on_click=generate_recs,
-        disabled=len(st.session_state.picks) != 5,
+        disabled=len(st.session_state.picks) < 5 or not model_ready,
         use_container_width=True,
     )
+    if not model_ready:
+        st.caption("The button unlocks once the recommender has loaded.")
