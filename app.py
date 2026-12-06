@@ -1,7 +1,11 @@
 import streamlit as st
 
+import bisect
+import functools
+import re
 import sys
 import threading
+import unicodedata
 from pathlib import Path
 sys.path.append(str(Path(__file__).parent / "src"))
 from data import load_data, split_users, popular_enough, DATA_DIR, _read_dat
@@ -86,10 +90,16 @@ def display_poster(movie_id):
 # The model takes a while to build, so it loads in a background thread while
 # the UI renders right away. The loader is a cache_resource, so it is started
 # once per server process and shared by every visitor.
-def build_model():
+def build_model(loader=None):
     ratings, movies = load_data()
     train, _, _ = split_users(ratings)
     allowed = popular_enough(train)
+
+    # Which movies the model will know, and how popular each one is, are ready
+    # well before the model is. Search uses them as soon as they exist.
+    if loader is not None:
+        loader.popularity = ratings.movieId.value_counts().to_dict()
+        loader.known = frozenset(int(m) for m in allowed)
 
     model = ItemKNNRecommender(
         n_neighbors=100,
@@ -104,17 +114,21 @@ def build_model():
 
 class ModelLoader:
     """Builds the recommender in a background thread.
-    Check .ready / .error; .result is (model, catalog, title_to_id) once ready."""
+    Check .ready / .error; .result is (model, catalog, title_to_id) once ready.
+    .known (movieIds the model can use) and .popularity ({movieId: number of
+    ratings}) are set partway through, once the ratings have been read."""
 
     def __init__(self):
         self.result = None
         self.error = None
+        self.known = None
+        self.popularity = None
         self._done = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
         try:
-            self.result = build_model()
+            self.result = build_model(self)
         except Exception as exc:  # shown in the UI instead of crashing the page
             self.error = exc
         finally:
@@ -138,7 +152,247 @@ def load_movies():
         movies = _read_dat(DATA_DIR / "movies.dat", ["movieId", "title", "genres"])
     else:
         movies = pd.read_csv(DATA_DIR / "movies.csv")
-    return movies.set_index("movieId")
+    movies = movies.set_index("movieId")
+    movies["display"] = movies.title.map(display_title)
+    return movies
+
+
+# Title clean-up and search
+# MovieLens stores titles as "Matrix, The (1999)" and keeps alternate titles
+# in brackets, e.g. "Seven (a.k.a. Se7en) (1995)". Every title is shown in its
+# natural form ("The Matrix (1999)"), and search ignores case, accents,
+# punctuation and the words "the", "a" and "an". Results are ranked by how
+# well they match, then by popularity (number of ratings), and small typos
+# are forgiven ("godfahter" finds The Godfather).
+
+# Articles MovieLens moves to the end of a title ("Postman, The", "Postino, Il")
+_TRAILING_ARTICLE = re.compile(
+    r"^(?P<rest>.+), (?P<art>The|A|An|La|Le|Les|L'|Il|Lo|El|Los|Las|Un|Une|Una|"
+    r"Die|Der|Das|Ein|Eine|De|Het|Det|Den)$"
+)
+_YEAR = re.compile(r"\s*\((?P<year>\d{4})(?:[-–]\d{0,4})?\)\s*$")
+_BRACKETS = re.compile(r"\s*\(([^()]*)\)\s*$")
+_AKA = re.compile(r"^a\.?k\.?a\.?\s+", re.IGNORECASE)
+# Words search ignores, in the title and in what the user types
+SKIP_WORDS = {"the", "a", "an"}
+
+
+def _front_article(title):
+    """'Matrix, The' -> 'The Matrix'; "Homme, L'" -> "L'Homme"."""
+    m = _TRAILING_ARTICLE.match(title.strip())
+    if not m:
+        return title.strip()
+    art = m.group("art")
+    return f"{art}{m.group('rest')}" if art.endswith("'") else f"{art} {m.group('rest')}"
+
+
+def parse_title(raw):
+    """Split a MovieLens title into (display title, year or None, alternate titles).
+    'Seven (a.k.a. Se7en) (1995)' -> ('Seven', 1995, ['Se7en'])."""
+    title = str(raw).strip()
+    year = None
+    m = _YEAR.search(title)
+    if m:
+        year = int(m.group("year"))
+        title = title[:m.start()]
+    alternates = []
+    # Trailing bracketed groups are alternate titles: "(a.k.a. 12 Monkeys)", "(Léon)"
+    while True:
+        m = _BRACKETS.search(title)
+        if not m or m.start() == 0:
+            break
+        alternates.insert(0, _front_article(_AKA.sub("", m.group(1))))
+        title = title[:m.start()]
+    return _front_article(title), year, alternates
+
+
+def display_title(raw):
+    """The title as people write it, with the year: 'The Matrix (1999)'."""
+    title, year, _ = parse_title(raw)
+    return f"{title} ({year})" if year else title
+
+
+def search_words(text):
+    """Lower-case words without accents or punctuation, skipping 'the', 'a', 'an'.
+    "Schindler's List" -> ['schindlers', 'list']; 'Spider-Man' -> ['spider', 'man']."""
+    text = unicodedata.normalize("NFKD", str(text))
+    text = "".join(c for c in text if not unicodedata.combining(c)).lower()
+    text = text.replace("&", " and ")
+    text = re.sub(r"['’.]", "", text)          # "don't" -> "dont", "A.I." -> "ai"
+    words = re.findall(r"[a-z0-9]+", text)
+    kept = [w for w in words if w not in SKIP_WORDS]
+    return kept or words                        # a title that is only "The" still matches
+
+
+def typo_distance(a, b, limit):
+    """Edits (insert, delete, change, swap two neighbors) to turn a into b,
+    or limit + 1 as soon as it is clear the answer is over limit."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    prev2 = None
+    prev = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = a[i - 1] != b[j - 1]
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if (i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]):
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        if min(cur) > limit:
+            return limit + 1
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+def _word_starts(words):
+    """Positions where each word starts once the words are squashed together."""
+    starts, pos = set(), 0
+    for w in words:
+        starts.add(pos)
+        pos += len(w)
+    return starts
+
+
+def _found_at_word_start(part, squashed, starts):
+    """Whether `part` covers whole words of `squashed`: it starts where a word
+    starts and, if it runs into a second word, ends where a word ends. So
+    "spiderman" matches "spiderman2" (Spider-Man 2), but "toy" does not match
+    "310toyuma" (3:10 to Yuma)."""
+    ends = {s for s in starts if s} | {len(squashed)}
+    i = squashed.find(part)
+    while i != -1:
+        end = i + len(part)
+        crosses = any(i < s < end for s in starts)
+        if i in starts and (not crosses or end in ends):
+            return True
+        i = squashed.find(part, i + 1)
+    return False
+
+
+def allowed_typos(word):
+    """Short words must be exact; longer words may have one or two typos."""
+    if word.isdigit() or len(word) < 4:
+        return 0
+    return 1 if len(word) < 8 else 2
+
+
+class TitleIndex:
+    """Search index over every movie title. Built once per dataset."""
+
+    def __init__(self, movies):
+        self.ids = []
+        self.display = []
+        self.compact = []     # every searchable name squashed together: 'spiderman2'
+        self.word_starts = [] # where each word starts in those squashed names
+        self.year = []
+        self.word_rows = {}   # word -> set of rows whose title has it
+        for row, (movie_id, raw) in enumerate(movies.title.items()):
+            title, year, alternates = parse_title(raw)
+            self.ids.append(int(movie_id))
+            self.display.append(f"{title} ({year})" if year else title)
+            self.year.append(year)
+            names = [title, *alternates]
+            self.compact.append(["".join(search_words(n)) for n in names])
+            self.word_starts.append([_word_starts(search_words(n)) for n in names])
+            for word in {w for n in names for w in search_words(n)} | ({str(year)} if year else set()):
+                self.word_rows.setdefault(word, set()).add(row)
+        self.vocab = sorted(self.word_rows)
+        self.vocab_by_length = {}
+        for w in self.vocab:
+            self.vocab_by_length.setdefault(len(w), []).append(w)
+
+    def _prefix_words(self, word):
+        start = bisect.bisect_left(self.vocab, word)
+        end = bisect.bisect_left(self.vocab, word + "￿")
+        return self.vocab[start:end]
+
+    @functools.lru_cache(maxsize=2048)
+    def _typo_words(self, word, as_prefix):
+        """Words within a couple of typos of `word` (or, if as_prefix, words that
+        start with something within a couple of typos of it)."""
+        limit = allowed_typos(word)
+        if limit == 0:
+            return ()
+        found = []
+        lengths = range(len(word) - limit, len(word) + limit + 1)
+        if as_prefix:   # longer words may start with a near-miss of `word`
+            lengths = range(len(word) - limit, max(self.vocab_by_length) + 1)
+        for w in (w for n in lengths for w in self.vocab_by_length.get(n, ())):
+            if typo_distance(word, w, limit) <= limit:
+                found.append(w)
+            elif as_prefix and len(w) > len(word) and min(
+                typo_distance(word, w[:len(word) + d], limit) for d in (-1, 0, 1)
+            ) <= limit:
+                found.append(w)
+        return tuple(found)
+
+    def _match(self, words, typos):
+        """{row: number of query words matched only with a typo}."""
+        result = None
+        for i, word in enumerate(words):
+            rows = {}
+            # Any word may be typed partly ("lor of the rin"); the last one usually is.
+            for w in self._prefix_words(word):
+                for r in self.word_rows[w]:
+                    rows[r] = 0
+            if typos:
+                for w in self._typo_words(word, i == len(words) - 1):
+                    for r in self.word_rows[w]:
+                        rows.setdefault(r, 1)
+            if result is None:
+                result = rows
+            else:
+                result = {r: result[r] + t for r, t in rows.items() if r in result}
+            if not result:
+                return {}
+        return result or {}
+
+    def search(self, query, known=None, popularity=None, limit=8):
+        """Best matches for `query` as (movieId, display title, close_match) tuples.
+        known: if given, only these movieIds are returned (movies the model knows).
+        popularity: {movieId: number of ratings}, used to rank equally good matches.
+        close_match is True when a result only matched with a typo."""
+        words = search_words(query)
+        if not words:
+            return []
+        squashed = "".join(words)
+        popularity = popularity or {}
+
+        def usable(row):
+            return known is None or self.ids[row] in known
+
+        hits = {r: t for r, t in self._match(words, typos=False).items() if usable(r)}
+        # Words typed together or apart: "spiderman" finds "Spider-Man"
+        for row, names in enumerate(self.compact):
+            if row not in hits and any(squashed in n for n in names) and usable(row):
+                if any(_found_at_word_start(squashed, n, starts)
+                       for n, starts in zip(names, self.word_starts[row])):
+                    hits[row] = 0
+        # Only look for typos when the exact search comes up short
+        if len(hits) < limit:
+            for r, t in self._match(words, typos=True).items():
+                if r not in hits and usable(r):
+                    hits[r] = t
+
+        def rank(row):
+            names = self.compact[row]
+            if squashed in names:
+                closeness = 0        # the whole title: "heat" -> Heat
+            elif any(n.startswith(squashed) for n in names):
+                closeness = 1        # start of the title: "godfather" -> The Godfather Part II
+            else:
+                closeness = 2
+            # then more popular, then shorter (nearer the query), then newer
+            return (hits[row], closeness, -popularity.get(self.ids[row], 0),
+                    len(self.display[row]), -(self.year[row] or 0))
+
+        best = sorted(hits, key=rank)[:limit]
+        return [(self.ids[r], self.display[r], hits[r] > 0) for r in best]
+
+
+@st.cache_resource(show_spinner=False)
+def get_title_index(dataset_dir):
+    return TitleIndex(load_movies())
 
 
 loader = get_model_loader()
@@ -146,14 +400,14 @@ model_ready = loader.ready
 
 # Every movie title, so marks made before the model loads always have a name.
 all_movies = load_movies()
+title_index = get_title_index(str(DATA_DIR))
+title_to_id = {t: int(m) for m, t in all_movies.title.items()}
+model = loader.result[0] if model_ready else None
 
-if model_ready:
-    # Only movies the model knows about
-    model, catalog, title_to_id = loader.result
-else:
-    model = None
-    catalog = all_movies
-    title_to_id = {t: int(m) for m, t in catalog.title.items()}
+# Movies the model knows, once the ratings have been read (None until then;
+# search shows every movie in the meantime).
+known_movies = loader.known
+movie_popularity = loader.popularity
 
 
 # Shows loading progress and reruns the page once the model is ready, so the
@@ -168,8 +422,12 @@ def model_status():
     elif loader.ready:
         if not model_ready:
             st.rerun(scope="app")
+    elif loader.known is not None and known_movies is None:
+        st.rerun(scope="app")   # search can now hide movies the model won't know
     else:
-        st.info("Loading the recommender...")
+        st.info("Loading the recommender in the background. "
+                "You can start picking movies now.")
+
 
 # Love / like / seen marks
 # Each marked movie has a tier, as in the progress report: "love" counts
@@ -189,7 +447,7 @@ if "show_recs" not in st.session_state:
 
 
 def movie_title(movie_id):
-    return all_movies.title.get(movie_id, f"Movie {movie_id}")
+    return all_movies.display.get(movie_id, f"Movie {movie_id}")
 
 
 def movie_genres(movie_id):
@@ -199,6 +457,7 @@ def movie_genres(movie_id):
 
 def set_mark(movie_id, tier, from_recs=False):
     st.session_state.marks[movie_id] = tier
+    st.session_state.marks_changed = True
     if from_recs:
         # Recommendations are recomputed from all marks on every run, so the
         # marked movie drops out and new ones take its place.
@@ -208,6 +467,7 @@ def set_mark(movie_id, tier, from_recs=False):
 
 def remove_mark(movie_id):
     st.session_state.marks.pop(movie_id, None)
+    st.session_state.marks_changed = True
 
 
 def mark_buttons(movie_id, key_prefix, from_recs=False):
@@ -243,65 +503,85 @@ def can_recommend(marks):
     return len(marks) >= MIN_PICKS and any(t in ("love", "like") for t in marks.values())
 
 
-# ---------------------------------------------------------------------------
 # Page
 # ---------------------------------------------------------------------------
+# A mark changed and this is a full-page run, so the search fragment doesn't
+# need to ask for one (see search_section).
+st.session_state.marks_changed = False
+
 st.title("🎬 FLICK FINDER")
 model_status()
 
 st.header("Find your next favorite movie!")
-st.write(f"Mark at least {MIN_PICKS} movies to discover what to watch next. "
-         "There's no upper limit, and the more you mark, the better the picks.")
+st.write(f"There's no upper limit, and the more you mark, the better the picks.")
 
 st.subheader("Search for a movie")
 
-search_col, empty_col = st.columns([2, 1])
+SEARCH_RESULTS = 8
 
-#search bar
-with search_col:
-    search = st.text_input(
-        "Movie title",
-        placeholder="Search by movie title...",
-        label_visibility="collapsed"
+
+def search_box():
+    """The search field. It updates as you type (after a short pause) where the
+    installed Streamlit supports it, and on Enter otherwise."""
+    kwargs = dict(
+        placeholder="Start typing a title, e.g. matrix, godfather, toy story...",
+        label_visibility="collapsed",
+        key="search",
+    )
+    try:
+        return st.text_input("Movie title", live="300ms", **kwargs)
+    except TypeError:  # Streamlit without live text input
+        return st.text_input("Movie title", **kwargs)
+
+
+# The search lives in a fragment so typing reruns only the search results, not
+# the whole page. Marking a movie here still has to refresh "Your movies" and
+# the recommendations below, so a mark made in the search reruns the full page.
+@st.fragment
+def search_section():
+    if st.session_state.get("marks_changed"):
+        st.rerun(scope="app")
+
+    search_col, _ = st.columns([2, 1])
+    with search_col:
+        search = search_box()
+
+    if not search.strip():
+        return
+
+    results = title_index.search(
+        search,
+        known=known_movies,
+        popularity=movie_popularity,
+        limit=SEARCH_RESULTS,
     )
 
-if search.strip():
-    #find up to 6 movie titles matching the search
-    matches = catalog[
-        catalog.title.str.contains(
-            search.strip(),
-            case=False,
-            regex=False
-        )
-    ].head(6)
-
-    # Display a message if no movies match
-    if matches.empty:
+    if not results:
         st.caption("No matches. Try a different title.")
+        return
+    if all(close for _, _, close in results):
+        st.caption(f"No exact matches for “{search.strip()}”. Showing the closest titles.")
+    if known_movies is None:
+        st.caption("Still loading ratings, so results aren't sorted by popularity yet "
+                   "and may include movies the recommender can't use.")
 
-    # Display each matching movie with its poster and information
-    for movie_id, movie in matches.iterrows():
-        movie_id = int(movie_id)
-
-        # Get the poster using the MovieLens movie ID
-        poster = get_poster(movie_id)
-
-        # Keep the poster, title, and mark buttons together
+    # Each matching movie with its poster, title and love/like/seen buttons
+    for movie_id, title, _ in results:
         with st.container(border=True):
             image_col, info_col = st.columns([1, 4])
-
-            # Display the movie poster
             with image_col:
+                poster = get_poster(movie_id)
                 if poster:
                     st.image(poster, width=100)
                 else:
                     st.caption("Poster unavailable")
-
-            # Display the movie details and love/like/seen buttons
             with info_col:
-                st.markdown(f"**{movie['title']}**")
-                st.caption(movie["genres"].replace("|", ", "))
+                st.markdown(f"**{title}**")
+                st.caption(movie_genres(movie_id))
                 mark_buttons(movie_id, "search")
+
+
+search_section()
 
 st.subheader("Popular Movies others like")
 st.caption("Suggested starting points")
@@ -326,18 +606,28 @@ for start in range(0, len(popular), per_row):
         movie_id = title_to_id.get(title)
         if movie_id is None:
             continue
+        if known_movies is not None and movie_id not in known_movies:
+            continue  # the recommender can't use it on this dataset
         with col:
             with st.container(border=True):
                 #display movie poster at a consistent size
                 display_poster(movie_id)
-                st.markdown(f"**{title}**")
+                st.markdown(f"**{movie_title(movie_id)}**")
                 st.caption(genres)
                 mark_buttons(movie_id, "popular")
 
-# ---------------------------------------------------------------------------
 # Every marked movie, grouped by tier, where each mark can be changed or removed
 # ---------------------------------------------------------------------------
-marks = st.session_state.marks
+all_marks = st.session_state.marks
+
+# Search hides movies the recommender doesn't know, but until the ratings have
+# loaded it can't tell which those are. A movie marked in that window may turn
+# out to be one the model can't use. It stays on the list, flagged, but doesn't
+# count toward the minimum or go into the recommender.
+unknown_marks = set() if known_movies is None else {
+    m for m in all_marks if m not in known_movies
+}
+marks = {m: t for m, t in all_marks.items() if m not in unknown_marks}
 n_marked = len(marks)
 
 st.subheader("Your movies")
@@ -347,23 +637,36 @@ else:
     progress_text = f"{n_marked} marked. Keep adding as many as you like."
 st.progress(min(n_marked, MIN_PICKS) / MIN_PICKS, text=progress_text)
 
-if not marks:
-    st.caption("Movies you mark as love, like or seen show up here.")
+if unknown_marks:
+    n = len(unknown_marks)
+    st.warning(
+        f"{n} of your movies {'has' if n == 1 else 'have'} too few ratings for the "
+        "recommender to use, so " + ("it doesn't" if n == 1 else "they don't")
+        + f" count toward the {MIN_PICKS} or shape your picks. "
+        + ("It's marked ⚠️ below. You can keep it or remove it." if n == 1 else
+           "They're marked below. You can keep them or remove them.")
+    )
+
+if not all_marks:
+    st.caption("Your movies show up here.")
 else:
-    counts = {t: sum(1 for v in marks.values() if v == t) for t in TIER_LABELS}
+    counts = {t: sum(1 for v in all_marks.values() if v == t) for t in TIER_LABELS}
     tabs = st.tabs(
-        [f"All ({n_marked})"]
+        [f"All ({len(all_marks)})"]
         + [f"{TIER_LABELS[t]} ({counts[t]})" for t in TIER_LABELS]
     )
     for tab, tier_filter in zip(tabs, [None, *TIER_LABELS]):
         with tab:
-            shown = [m for m, t in marks.items() if tier_filter in (None, t)]
+            shown = [m for m, t in all_marks.items() if tier_filter in (None, t)]
             if not shown:
                 st.caption("Nothing here yet.")
             for movie_id in shown:
                 title_col, buttons_col = st.columns([3, 2], vertical_alignment="center")
                 with title_col:
-                    st.markdown(f"**{movie_title(movie_id)}**")
+                    flag = "⚠️ " if movie_id in unknown_marks else ""
+                    st.markdown(f"{flag}**{movie_title(movie_id)}**")
+                    if flag:
+                        st.caption("Too few ratings for the recommender to use.")
                     st.caption(movie_genres(movie_id))
                 with buttons_col:
                     mark_buttons(movie_id, f"marks_{tier_filter or 'all'}")
@@ -406,8 +709,7 @@ with mid:
     elif n_marked < MIN_PICKS:
         st.caption(f"Mark {MIN_PICKS - n_marked} more to unlock recommendations.")
     elif not ready_to_recommend:
-        st.caption("Love or like at least one movie. Seen movies don't steer "
-                   "the recommendations.")
+        st.caption("Love or like at least one movie.")
 
 # Recommendations, on the same page. They are recomputed from all current
 # marks on every run (scoring is instant), so marking a recommendation, or
@@ -423,9 +725,7 @@ if st.session_state.show_recs and model_ready:
         n_loved = sum(1 for t in marks.values() if t == "love")
         n_liked = sum(1 for t in marks.values() if t == "like")
         n_seen = sum(1 for t in marks.values() if t == "seen")
-        st.caption(f"Based on {n_loved} loved and {n_liked} liked movies"
-                   + (f", leaving out {n_seen} you've seen" if n_seen else "")
-                   + ". Seen one of these? Mark it and you'll get a new pick in its place.")
+        st.caption(f"Seen one of these? Mark it and you'll get a new pick in its place.")
 
         recs = model.recommend(dict(marks), k=N_RECS)
 
