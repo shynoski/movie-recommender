@@ -21,17 +21,26 @@ st.set_page_config(
     layout="wide"
 )
 
-#keep movie poster images consistent across cards
+# Keep movie poster images consistent across cards, and small enough that a
+# row of 5 cards fits on screen without scrolling.
+POSTER_MAX_WIDTH = 150   # px
 st.markdown(
-    """
+    f"""
     <style>
     /* Movie posters inside Streamlit image elements */
-    [data-testid="stImage"] img {
+    [data-testid="stImage"] img {{
         aspect-ratio: 2 / 3;
         object-fit: cover;
         width: 100%;
-        max-width: 220px;
-    }
+        max-width: {POSTER_MAX_WIDTH}px;
+    }}
+    /* Center the poster in its card */
+    [data-testid="stImage"],
+    [data-testid="stImageContainer"] {{
+        margin-left: auto;
+        margin-right: auto;
+        align-items: center;
+    }}
     </style>
     """,
     unsafe_allow_html=True,
@@ -158,7 +167,6 @@ def load_movies():
     movies["display"] = movies.title.map(display_title)
     return movies
 
-
 # Title clean-up and search
 # MovieLens stores titles as "Matrix, The (1999)" and keeps alternate titles
 # in brackets, e.g. "Seven (a.k.a. Se7en) (1995)". Every title is shown in its
@@ -175,6 +183,7 @@ _TRAILING_ARTICLE = re.compile(
 _YEAR = re.compile(r"\s*\((?P<year>\d{4})(?:[-–]\d{0,4})?\)\s*$")
 _BRACKETS = re.compile(r"\s*\(([^()]*)\)\s*$")
 _AKA = re.compile(r"^a\.?k\.?a\.?\s+", re.IGNORECASE)
+_DANGLING_OR = re.compile(r"\s*(?::\s*or|:)\s*$", re.IGNORECASE)
 # Words search ignores, in the title and in what the user types
 SKIP_WORDS = {"the", "a", "an"}
 
@@ -205,6 +214,11 @@ def parse_title(raw):
             break
         alternates.insert(0, _front_article(_AKA.sub("", m.group(1))))
         title = title[:m.start()]
+    # A bracketed subtitle joined with ": Or" or ":", as in "Birdman: Or (The
+    # Unexpected Virtue of Ignorance)", leaves the connector dangling: drop it
+    # so the title reads "Birdman". The subtitle stays searchable.
+    if alternates:
+        title = _DANGLING_OR.sub("", title)
     return _front_article(title), year, alternates
 
 
@@ -427,8 +441,7 @@ def model_status():
     elif loader.known is not None and known_movies is None:
         st.rerun(scope="app")   # search can now hide movies the model won't know
     else:
-        st.info("Loading the recommender in the background. "
-                "You can start picking movies now.")
+        st.info("Loading the recommender...")
 
 
 # Love / like / seen marks
@@ -438,6 +451,7 @@ def model_status():
 # the app passes {movieId: tier} straight to model.recommend().
 MIN_PICKS = 5   # movies needed before recommendations unlock
 N_RECS = 5      # recommendations shown at a time
+PER_ROW = 5     # cards per row, for popular movies and recommendations
 
 TIER_LABELS = {"love": "Love", "like": "Like", "seen": "Seen"}
 TIER_NAMES = {"love": "Loved", "like": "Liked", "seen": "Seen"}
@@ -446,6 +460,8 @@ if "marks" not in st.session_state:
     st.session_state.marks = {}       # {movieId: "love" | "like" | "seen"}, in the order added
 if "show_recs" not in st.session_state:
     st.session_state.show_recs = False
+if "recs_shown" not in st.session_state:
+    st.session_state.recs_shown = N_RECS   # grows by N_RECS with each "Show more"
 
 
 def movie_title(movie_id):
@@ -455,6 +471,15 @@ def movie_title(movie_id):
 def movie_genres(movie_id):
     genres = all_movies.genres.get(movie_id, "")
     return genres.replace("|", ", ") if isinstance(genres, str) else ""
+
+
+def movie_genre_set(movie_id):
+    genres = all_movies.genres.get(movie_id, "")
+    return set(genres.split("|")) if isinstance(genres, str) else set()
+
+
+# Release year of every movie, from its title ("Heat (1995)" -> 1995)
+movie_years = dict(zip(title_index.ids, title_index.year))
 
 
 def set_mark(movie_id, tier, from_recs=False):
@@ -505,15 +530,14 @@ def can_recommend(marks):
     return len(marks) >= MIN_PICKS and any(t in ("love", "like") for t in marks.values())
 
 
-# Why each movie was recommended:
 # A recommendation's score is the sum of what each loved/liked movie gave it:
 # similarity ** sim_power * tier weight, for every pick that has it among its
-# nearest neighbors (see knn.py). The reason line names the picks that gave
-# the most. The badge compares each score with the best one, because raw scores
-# can't be compared between users (more picks means bigger sums), so no numbers
-# are shown.
-REASON_MAX_PICKS = 2       # picks named in a reason line
-REASON_MIN_SHARE = 0.3     # a second pick is named only if it gave >= 30% of what the first did
+# nearest neighbors (see knn.py). The ⓘ next to the badge names every pick that
+# gave it points, biggest contribution first. The badge compares each score
+# with the best one, because raw scores can't be compared between users (more
+# picks means bigger sums), so no numbers are shown.
+REASON_MAX_PICKS = 8       # picks named in a reason; any beyond that are counted
+REASON_MAIN_SHARE = 0.3    # picks giving >= 30% of the top pick's points are the main reason
 
 # (lowest score relative to the best, badge, color); checked top to bottom
 SCORE_BADGES = [
@@ -527,6 +551,12 @@ TIER_VERBS = {"love": "loved", "like": "liked"}
 st.markdown(
     """
     <style>
+    .rec-badge-row {
+        display: flex;
+        align-items: center;
+        gap: 0.4em;
+        margin-bottom: 0.3em;
+    }
     .rec-badge {
         display: inline-block;
         padding: 0.1em 0.6em;
@@ -534,13 +564,59 @@ st.markdown(
         color: white;
         font-size: 0.8em;
         font-weight: 600;
-        margin-bottom: 0.3em;
     }
-    .rec-reason {
-        font-size: 0.85em;
+    /* The little "i" next to the badge; hover (or tap) to see why it was picked */
+    .rec-info {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1.25em;
+        height: 1.25em;
+        border-radius: 50%;
+        border: 1px solid currentColor;
+        font-size: 0.8em;
+        font-weight: 700;
         font-style: italic;
-        opacity: 0.85;
-        margin: 0.2em 0 0.5em 0;
+        font-family: Georgia, serif;
+        opacity: 0.6;
+        cursor: help;
+        outline: none;
+    }
+    .rec-info:hover, .rec-info:focus { opacity: 1; }
+    .rec-info .rec-tip {
+        visibility: hidden;
+        opacity: 0;
+        transition: opacity 0.15s;
+        position: absolute;
+        bottom: 1.7em;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 1000;
+        width: max-content;
+        max-width: 240px;
+        padding: 0.5em 0.7em;
+        border-radius: 6px;
+        background: #262730;
+        color: #fafafa;
+        font-family: "Source Sans", "Source Sans Pro", sans-serif;
+        font-style: normal;
+        font-weight: 400;
+        font-size: 1.05em;
+        line-height: 1.35;
+        text-align: left;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+        pointer-events: none;
+    }
+    .rec-info:hover .rec-tip, .rec-info:focus .rec-tip {
+        visibility: visible;
+        opacity: 1;
+    }
+    /* Let the tooltip spill outside its card instead of being cut off */
+    [data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stColumn"],
+    [data-testid="stMarkdownContainer"] {
+        overflow: visible !important;
     }
     </style>
     """,
@@ -579,20 +655,37 @@ def _join(items):
     return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
-def reason_line(contributions):
-    """'Because you loved Coraline and liked Dr. Horrible.' from the top picks."""
-    if not contributions:
-        return "Similar to movies you loved and liked."
-    best = contributions[0][2]
-    named = [c for c in contributions[:REASON_MAX_PICKS] if c[2] >= REASON_MIN_SHARE * best]
-    # group by tier, loved first: "you loved A and B and liked C"
+def _tier_phrase(picks):
+    """'loved A and B and liked C' for [(movieId, tier, points), ...], loved first."""
     parts = []
     for tier in ("love", "like"):
         # titles without the year read better in a sentence: "loved Coraline"
-        titles = [short_title(m) for m, t, _ in named if t == tier]
+        titles = [short_title(m) for m, t, _ in picks if t == tier]
         if titles:
             parts.append(f"{TIER_VERBS[tier]} {_join(titles)}")
-    return "Because you " + " and ".join(parts) + "."
+    return " and ".join(parts)
+
+
+def reason_line(contributions):
+    """Names every pick that gave this movie points (up to REASON_MAX_PICKS),
+    split into the ones that mattered most and the smaller nudges, e.g.
+    'Mostly because you loved Gone Girl and Black Swan. Also a smaller nudge
+    from: you loved Get Out.'
+    The order the user marked movies in plays no part: points come only from
+    how similar each pick is to this movie (see pick_contributions)."""
+    if not contributions:
+        return "Similar to movies you loved and liked."
+    named = contributions[:REASON_MAX_PICKS]
+    best = named[0][2]
+    main = [c for c in named if c[2] >= REASON_MAIN_SHARE * best]
+    minor = [c for c in named if c[2] < REASON_MAIN_SHARE * best]
+    line = ("Because you " if not minor else "Mostly because you ") + _tier_phrase(main) + "."
+    if minor:
+        line += " Also a smaller nudge from: you " + _tier_phrase(minor) + "."
+    extra = len(contributions) - len(named)
+    if extra:
+        line += f" Plus {extra} more of your picks."
+    return line
 
 
 def score_badge(score, best):
@@ -606,21 +699,324 @@ def score_badge(score, best):
     return SCORE_BADGES[-1][1:]
 
 
-def badge_html(label, color):
-    return f'<span class="rec-badge" style="background:{color}">{label}</span>'
+# Result filters and "Show more"
+@st.cache_data(show_spinner=False)
+def model_filter_options(movie_ids):
+    """(sorted genres, (first year, last year)) over the movies the model knows."""
+    genres = set()
+    years = []
+    for m in movie_ids:
+        genres |= movie_genre_set(int(m))
+        year = movie_years.get(int(m))
+        if year:
+            years.append(year)
+    genres.discard("(no genres listed)")
+    genres.discard("")
+    return sorted(genres), ((min(years), max(years)) if years else (1900, 2030))
+
+
+def reset_shown():
+    st.session_state.recs_shown = N_RECS
+
+
+def show_more():
+    st.session_state.recs_shown += N_RECS
+
+
+def reset_filters(full_years):
+    st.session_state.filter_genres = []
+    st.session_state.filter_years = full_years
+    reset_shown()
+
+
+def balance_across_picks(ranked, model, marks):
+    """Reorder [(movieId, score), ...] so each loved/liked pick gets its share.
+
+    Some picks have many close neighbors (popular, well-rated movies) and give
+    out far more points than niche ones, so they can take every top slot. Here
+    each recommendation is filed under the pick that gave it the most points,
+    then the list is dealt out round-robin: each round takes the best remaining
+    movie from every pick's group, strongest group first. Scores are unchanged
+    (badges still compare with the best score); only the order moves. Movies
+    no pick gave points to (popular fill-ins) keep their place at the end.
+    Mirrors the neighbor lookup in pick_contributions()."""
+    k_nb = min(model.n_neighbors, model.nbr_idx.shape[1])
+    # points each loved/liked pick gives each of its neighbors: {pick: {row: points}}
+    gives = {}
+    for pick, tier in marks.items():
+        weight = knn.TIER_WEIGHTS.get(tier)
+        pick_row = model.movie_index.get(pick)
+        if weight is None or pick_row is None:
+            continue
+        sims = model.nbr_sim[pick_row, :k_nb]
+        gives[pick] = {int(r): float(s) ** model.sim_power * weight
+                       for r, s in zip(model.nbr_idx[pick_row, :k_nb], sims) if s > 0}
+    if len(gives) < 2:
+        return ranked
+
+    groups = {pick: [] for pick in gives}   # already in ranked order
+    rest = []
+    for movie_id, score in ranked:
+        row = model.movie_index.get(movie_id)
+        top = max(gives, key=lambda p: gives[p].get(row, 0.0))
+        if score > 0 and gives[top].get(row, 0.0) > 0:
+            groups[top].append((movie_id, score))
+        else:
+            rest.append((movie_id, score))
+
+    balanced = []
+    queues = [g for g in groups.values() if g]
+    while queues:
+        queues.sort(key=lambda g: -g[0][1])   # strongest remaining group first
+        for g in queues:
+            balanced.append(g.pop(0))
+        queues = [g for g in queues if g]
+    return balanced + rest
+
+
+def badge_html(label, color, reason):
+    """The badge, with an ⓘ that shows `reason` on hover (or tap)."""
+    return (
+        '<div class="rec-badge-row">'
+        f'<span class="rec-badge" style="background:{color}">{html.escape(label)}</span>'
+        f'<span class="rec-info" tabindex="0" aria-label="{html.escape(reason)}">i'
+        f'<span class="rec-tip">{html.escape(reason)}</span></span>'
+        '</div>'
+    )
+
+
+def show_recs():
+    st.session_state.show_recs = True
 
 
 # Page
-# ---------------------------------------------------------------------------
 # A mark changed and this is a full-page run, so the search fragment doesn't
 # need to ask for one (see search_section).
 st.session_state.marks_changed = False
+
+# Every marked movie
+all_marks = st.session_state.marks
+
+# Search hides movies the recommender doesn't know, but until the ratings have
+# loaded it can't tell which those are. A movie marked in that window may turn
+# out to be one the model can't use. It stays on the list, flagged, but doesn't
+# count toward the minimum or go into the recommender.
+unknown_marks = set() if known_movies is None else {
+    m for m in all_marks if m not in known_movies
+}
+marks = {m: t for m, t in all_marks.items() if m not in unknown_marks}
+n_marked = len(marks)
+ready_to_recommend = can_recommend(marks)
 
 st.title("🎬 FLICK FINDER")
 model_status()
 
 st.header("Find your next favorite movie!")
-st.write(f"There's no upper limit, and the more you mark, the better the picks.")
+st.write(f"Mark at least {MIN_PICKS} movies to discover what to watch next. "
+         "There's no upper limit, and the more you mark, the better the picks.")
+
+# Progress and the recommendations button sit at the top of the page, so they
+# never scroll out of reach as the lists below grow. Recommendations appear
+# right underneath.
+st.markdown(
+    """
+    <style>
+    .st-key-recs_btn button {
+        min-height: 3.2em;
+    }
+    .st-key-recs_btn button p {
+        font-size: 1.3em;
+        font-weight: 700;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+_, mid, _ = st.columns([1, 2, 1])
+with mid:
+    st.button(
+        "Get your recommendations!",
+        key="recs_btn",
+        type="primary",
+        on_click=show_recs,
+        disabled=not ready_to_recommend or not model_ready,
+        use_container_width=True,
+    )
+    if not model_ready:
+        st.caption("The button unlocks once the recommender has loaded.")
+    elif n_marked < MIN_PICKS:
+        st.caption(f"Mark {MIN_PICKS - n_marked} more to unlock recommendations.")
+    elif not ready_to_recommend:
+        st.caption("Love or like at least one movie.")
+    # completion bar under the button
+    if n_marked < MIN_PICKS:
+        progress_text = f"{n_marked} of {MIN_PICKS} marked"
+    else:
+        progress_text = f"{n_marked} marked. Keep adding as many as you like."
+    st.progress(min(n_marked, MIN_PICKS) / MIN_PICKS, text=progress_text)
+
+# Sidebar: your picks at a glance, grouped by tier, always in view while you
+# search or browse recommendations. Each one can be removed with ✕; changing a
+# tier is done with the full buttons under "Your movies".
+st.markdown(
+    """
+    <style>
+    [data-testid="stSidebar"] .side-pick {
+        font-size: 0.9em;
+        line-height: 1.25;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.header("Your picks")
+    st.progress(
+        min(n_marked, MIN_PICKS) / MIN_PICKS,
+        text=(f"{n_marked} of {MIN_PICKS} marked" if n_marked < MIN_PICKS
+              else f"{n_marked} marked"),
+    )
+    if not all_marks:
+        st.caption("Movies you mark as love, like or seen show up here.")
+    for tier, label in TIER_LABELS.items():
+        in_tier = [m for m, t in all_marks.items() if t == tier]
+        if not in_tier:
+            continue
+        st.markdown(f"**{label}** ({len(in_tier)})")
+        for movie_id in in_tier:
+            title_col, remove_col = st.columns([5, 1], vertical_alignment="center")
+            with title_col:
+                flag = "⚠️ " if movie_id in unknown_marks else ""
+                st.markdown(
+                    f'<div class="side-pick">{flag}{html.escape(movie_title(movie_id))}</div>',
+                    unsafe_allow_html=True,
+                )
+            with remove_col:
+                st.button(
+                    "✕",
+                    key=f"side_remove_{movie_id}",
+                    help="Remove this mark",
+                    on_click=remove_mark,
+                    args=(movie_id,),
+                )
+
+# Recommendations, right under the button. They are recomputed from all current
+# marks on every run (scoring is instant), so marking a recommendation, or
+# changing a mark below, updates them straight away.
+if st.session_state.show_recs and model_ready:
+    st.divider()
+    st.header("Recommended for you")
+
+    if not ready_to_recommend:
+        st.info(f"Mark at least {MIN_PICKS} movies, with at least one loved or "
+                "liked, to see recommendations.")
+    else:
+        n_loved = sum(1 for t in marks.values() if t == "love")
+        n_liked = sum(1 for t in marks.values() if t == "like")
+        n_seen = sum(1 for t in marks.values() if t == "seen")
+        st.caption(f"Based on {n_loved} loved and {n_liked} liked movies"
+                   + (f", leaving out {n_seen} you've seen" if n_seen else "")
+                   + ". Hover over ⓘ to see why a movie was picked. Seen one of "
+                     "these? Mark it and you'll get a new pick in its place.")
+
+        # Rank every movie the model knows, so the filters below can dig past
+        # the top few (movies with no KNN score come last as popular fill-ins).
+        ranked = model.recommend_with_scores(dict(marks), k=len(model.movie_ids))
+        # Badges compare with the best recommendation overall, not the best one
+        # left after filtering, so a weak match in a narrow genre isn't sold
+        # as a "Top pick".
+        best_score = max((s for _, s in ranked), default=0.0)
+
+        genre_options, model_years = model_filter_options(tuple(model.movie_ids))
+        st.toggle(
+            "Balance across my picks",
+            value=True,
+            key="balance_recs",
+            on_change=reset_shown,
+            help="On: every movie you loved or liked gets its own recommendations "
+                 "near the top, instead of a few strongly connected picks taking "
+                 "every slot. Off: the model's raw ranking.",
+        )
+        filter_cols = st.columns([3, 2, 1], vertical_alignment="bottom")
+        with filter_cols[0]:
+            chosen_genres = st.multiselect(
+                "Genres",
+                genre_options,
+                key="filter_genres",
+                placeholder="Any genre",
+                on_change=reset_shown,
+                help="Show movies in any of the chosen genres.",
+            )
+        with filter_cols[1]:
+            if model_years[0] < model_years[1]:
+                if "filter_years" not in st.session_state:
+                    st.session_state.filter_years = model_years
+                year_range = st.slider(
+                    "Release year",
+                    min_value=model_years[0],
+                    max_value=model_years[1],
+                    key="filter_years",
+                    on_change=reset_shown,
+                )
+            else:
+                year_range = model_years
+        with filter_cols[2]:
+            filters_on = bool(chosen_genres) or tuple(year_range) != tuple(model_years)
+            st.button("Reset filters", key="reset_filters", on_click=reset_filters,
+                      args=(model_years,), disabled=not filters_on,
+                      use_container_width=True)
+
+        def passes(movie_id):
+            if chosen_genres and not (movie_genre_set(movie_id) & set(chosen_genres)):
+                return False
+            if tuple(year_range) != tuple(model_years):
+                year = movie_years.get(movie_id)
+                if year is None or not (year_range[0] <= year <= year_range[1]):
+                    return False
+            return True
+
+        matching = [(m, s) for m, s in ranked if passes(m)]
+        if st.session_state.get("balance_recs", True):
+            matching = balance_across_picks(matching, model, marks)
+        recs = matching[:st.session_state.recs_shown]
+
+        if not recs:
+            st.info("No recommendations match these filters. Try widening them.")
+
+        for start in range(0, len(recs), PER_ROW):
+            cols = st.columns(PER_ROW)
+            for col, (movie_id, score) in zip(cols, recs[start:start + PER_ROW]):
+                badge = score_badge(score, best_score)
+                if badge == POPULAR_BADGE:
+                    reason = "Popular with lots of viewers. Mark more movies for more personal picks."
+                else:
+                    reason = reason_line(pick_contributions(model, marks, movie_id))
+                with col:
+                    with st.container(border=True):
+                        display_poster(movie_id)
+                        st.markdown(badge_html(*badge, reason), unsafe_allow_html=True)
+                        st.markdown(f"**{movie_title(movie_id)}**")
+                        st.caption(movie_genres(movie_id))
+                        for tier, label in TIER_LABELS.items():
+                            st.button(
+                                label,
+                                key=f"rec_{tier}_{movie_id}",
+                                on_click=set_mark,
+                                args=(movie_id, tier, True),
+                                use_container_width=True,
+                            )
+
+        if len(matching) > len(recs):
+            _, more_col, _ = st.columns([2, 1, 2])
+            with more_col:
+                st.button("Show more", key="show_more", on_click=show_more,
+                          use_container_width=True)
+        elif recs and filters_on:
+            st.caption("That's every recommendation that matches these filters.")
+
+    st.divider()
 
 st.subheader("Search for a movie")
 
@@ -642,8 +1038,9 @@ def search_box():
 
 
 # The search lives in a fragment so typing reruns only the search results, not
-# the whole page. Marking a movie here still has to refresh "Your movies" and
-# the recommendations below, so a mark made in the search reruns the full page.
+# the whole page. Marking a movie here still has to refresh the progress,
+# "Your movies" and the recommendations, so a mark made in the search reruns
+# the full page.
 @st.fragment
 def search_section():
     if st.session_state.get("marks_changed"):
@@ -690,58 +1087,64 @@ def search_section():
 
 search_section()
 
-st.subheader("Popular Movies others like")
+st.subheader("Popular movies others like")
 st.caption("Suggested starting points")
 
-#hard coded popular movies to display
-popular = [
-    ("Forrest Gump (1994)", "Comedy, Drama, Romance"),
-    ("Shawshank Redemption, The (1994)", "Crime, Drama"),
-    ("Pulp Fiction (1994)", "Comedy, Crime, Drama"),
-    ("Matrix, The (1999)", "Action, Sci-Fi, Thriller"),
-    ("Toy Story (1995)", "Adventure, Animation, Children"),
-    ("Jurassic Park (1993)", "Action, Adventure, Sci-Fi"),
+# The 10 most-rated movies in MovieLens, most-rated first (movieIds are the same
+# across the MovieLens datasets). A couple of spares fill in if the model can't
+# use one of them on the current dataset.
+POPULAR_IDS = [
+    356,   # Forrest Gump
+    318,   # The Shawshank Redemption
+    296,   # Pulp Fiction
+    593,   # The Silence of the Lambs
+    2571,  # The Matrix
+    260,   # Star Wars: Episode IV - A New Hope
+    480,   # Jurassic Park
+    527,   # Schindler's List
+    110,   # Braveheart
+    589,   # Terminator 2: Judgment Day
+    2959,  # Fight Club (spare)
+    1,     # Toy Story (spare)
 ]
+N_POPULAR = 10
 
-per_row = 3
-for start in range(0, len(popular), per_row):
-    cols = st.columns(per_row)
+popular = [
+    m for m in POPULAR_IDS
+    if m in all_movies.index and (known_movies is None or m in known_movies)
+][:N_POPULAR]
 
-    for col, (title, genres) in zip(
-        cols, popular[start:start + per_row]
-    ):
-        movie_id = title_to_id.get(title)
-        if movie_id is None:
-            continue
-        if known_movies is not None and movie_id not in known_movies:
-            continue  # the recommender can't use it on this dataset
-        with col:
-            with st.container(border=True):
-                #display movie poster at a consistent size
-                display_poster(movie_id)
-                st.markdown(f"**{movie_title(movie_id)}**")
-                st.caption(genres)
-                mark_buttons(movie_id, "popular")
+# Narrow cards: tighten the Love / Like / Seen buttons so they fit on one line
+st.markdown(
+    """
+    <style>
+    .st-key-popular_grid button {
+        padding: 0.2rem 0.25rem;
+        min-height: 2rem;
+    }
+    .st-key-popular_grid button p {
+        font-size: 0.85rem;
+        white-space: nowrap;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+with st.container(key="popular_grid"):
+    for start in range(0, len(popular), PER_ROW):
+        cols = st.columns(PER_ROW)
+        for col, movie_id in zip(cols, popular[start:start + PER_ROW]):
+            with col:
+                with st.container(border=True):
+                    # display movie poster at a consistent size
+                    display_poster(movie_id)
+                    st.markdown(f"**{movie_title(movie_id)}**")
+                    st.caption(movie_genres(movie_id))
+                    mark_buttons(movie_id, "popular")
 
 # Every marked movie, grouped by tier, where each mark can be changed or removed
-all_marks = st.session_state.marks
-
-# Search hides movies the recommender doesn't know, but until the ratings have
-# loaded it can't tell which those are. A movie marked in that window may turn
-# out to be one the model can't use. It stays on the list, flagged, but doesn't
-# count toward the minimum or go into the recommender.
-unknown_marks = set() if known_movies is None else {
-    m for m in all_marks if m not in known_movies
-}
-marks = {m: t for m, t in all_marks.items() if m not in unknown_marks}
-n_marked = len(marks)
-
 st.subheader("Your movies")
-if n_marked < MIN_PICKS:
-    progress_text = f"{n_marked} of {MIN_PICKS} marked"
-else:
-    progress_text = f"{n_marked} marked. Keep adding as many as you like."
-st.progress(min(n_marked, MIN_PICKS) / MIN_PICKS, text=progress_text)
 
 if unknown_marks:
     n = len(unknown_marks)
@@ -749,12 +1152,12 @@ if unknown_marks:
         f"{n} of your movies {'has' if n == 1 else 'have'} too few ratings for the "
         "recommender to use, so " + ("it doesn't" if n == 1 else "they don't")
         + f" count toward the {MIN_PICKS} or shape your picks. "
-        + ("It's marked below. You can keep it or remove it." if n == 1 else
-           "They're marked below. You can keep them or remove them.")
+        + ("It's marked ⚠️ below. You can keep it or remove it." if n == 1 else
+           "They're marked ⚠️ below. You can keep them or remove them.")
     )
 
 if not all_marks:
-    st.caption("Your movies show up here.")
+    st.caption("Movies you mark as love, like or seen show up here.")
 else:
     counts = {t: sum(1 for v in all_marks.values() if v == t) for t in TIER_LABELS}
     tabs = st.tabs(
@@ -769,93 +1172,10 @@ else:
             for movie_id in shown:
                 title_col, buttons_col = st.columns([3, 2], vertical_alignment="center")
                 with title_col:
-                    flag = "Not usable: " if movie_id in unknown_marks else ""
+                    flag = "⚠️ " if movie_id in unknown_marks else ""
                     st.markdown(f"{flag}**{movie_title(movie_id)}**")
                     if flag:
                         st.caption("Too few ratings for the recommender to use.")
                     st.caption(movie_genres(movie_id))
                 with buttons_col:
                     mark_buttons(movie_id, f"marks_{tier_filter or 'all'}")
-
-st.markdown(
-    """
-    <style>
-    .st-key-recs_btn button {
-        height: 5em;
-    }
-    .st-key-recs_btn button p {
-        font-size: 2em;
-        font-weight: 700;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-ready_to_recommend = can_recommend(marks)
-
-
-def show_recs():
-    st.session_state.show_recs = True
-
-
-#recs button
-_, mid, _ = st.columns([1, 2, 1])
-with mid:
-    st.button(
-        "Get your recommendations!",
-        key="recs_btn",
-        type="primary",
-        on_click=show_recs,
-        disabled=not ready_to_recommend or not model_ready,
-        use_container_width=True,
-    )
-    if not model_ready:
-        st.caption("The button unlocks once the recommender has loaded.")
-    elif n_marked < MIN_PICKS:
-        st.caption(f"Mark {MIN_PICKS - n_marked} more to unlock recommendations.")
-    elif not ready_to_recommend:
-        st.caption("Love or like at least one movie.")
-
-# Recommendations, on the same page. They are recomputed from all current
-# marks on every run (scoring is instant), so marking a recommendation, or
-# changing a mark above, updates them straight away.
-if st.session_state.show_recs and model_ready:
-    st.divider()
-    st.header("Recommended for you")
-
-    if not ready_to_recommend:
-        st.info(f"Mark at least {MIN_PICKS} movies, with at least one loved or "
-                "liked, to see recommendations.")
-    else:
-        n_loved = sum(1 for t in marks.values() if t == "love")
-        n_liked = sum(1 for t in marks.values() if t == "like")
-        n_seen = sum(1 for t in marks.values() if t == "seen")
-        st.caption(f"Seen one of these? Mark it and you'll get a new pick in its place.")
-
-        recs = model.recommend_with_scores(dict(marks), k=N_RECS)
-        best_score = max((s for _, s in recs), default=0.0)
-
-        cols = st.columns(N_RECS)
-        for col, (movie_id, score) in zip(cols, recs):
-            badge = score_badge(score, best_score)
-            if badge == POPULAR_BADGE:
-                reason = "Popular with lots of viewers. Mark more movies for more personal picks."
-            else:
-                reason = reason_line(pick_contributions(model, marks, movie_id))
-            with col:
-                with st.container(border=True):
-                    display_poster(movie_id)
-                    st.markdown(badge_html(*badge), unsafe_allow_html=True)
-                    st.markdown(f"**{movie_title(movie_id)}**")
-                    st.markdown(f'<div class="rec-reason">{html.escape(reason)}</div>',
-                                unsafe_allow_html=True)
-                    st.caption(movie_genres(movie_id))
-                    for tier, label in TIER_LABELS.items():
-                        st.button(
-                            label,
-                            key=f"rec_{tier}_{movie_id}",
-                            on_click=set_mark,
-                            args=(movie_id, tier, True),
-                            use_container_width=True,
-                        )
