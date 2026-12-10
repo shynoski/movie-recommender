@@ -133,9 +133,8 @@ def knn_variants():
 
 
 def final_model():
-    """The single model to report on the test set (and the one the demo uses).
-    Set this once validation picks a winner; it is currently the plain reference."""
-    return ItemKNNRecommender(n_neighbors=100)
+    """The single model to report on the test set (and the one the demo uses)."""
+    return ItemKNNRecommender(n_neighbors=100, sim_power=2)
 
 
 def plot_tradeoff(results, path):
